@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 
-use crate::document::Document;
+use crate::document::{Chunk, Document};
 
 pub struct Db {
     conn: Connection,
@@ -95,6 +95,38 @@ impl Db {
         tx.commit()?;
 
         Ok(())
+    }
+
+    pub fn get_chunks_with_embeddings(&self) -> anyhow::Result<Vec<Chunk>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT content, document_id, embedding, chunk_index 
+             FROM document_chunks WHERE embedding IS NOT NULL",
+        )?;
+
+        let chunks: Vec<Chunk> = stmt
+            .query_map([], |row| {
+                let embedding_json: String = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    embedding_json,
+                    row.get::<_, i64>(3)? as usize,
+                ))
+            })?
+            .filter_map(|row| {
+                let (content, document_id, embedding_json, chunk_index) = row.ok()?;
+                let embedding: Vec<f32> = serde_json::from_str(&embedding_json).ok()?;
+                Some(Chunk {
+                    content,
+                    document_id,
+                    embedding,
+                    chunk_index,
+                })
+            })
+            .collect();
+
+        tracing::debug!("Loaded {} chunks with embeddings", chunks.len());
+        Ok(chunks)
     }
 
     pub fn delete_document(&self, id: &str) -> anyhow::Result<()> {

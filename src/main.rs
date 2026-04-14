@@ -14,6 +14,7 @@ mod db;
 mod document;
 mod embedding;
 mod processing;
+mod search;
 mod ui;
 
 #[tokio::main]
