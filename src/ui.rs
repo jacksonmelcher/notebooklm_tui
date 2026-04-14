@@ -1,115 +1,280 @@
 use crate::app::{App, ChatRole, Focus, Mode};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols;
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::canvas::{Canvas, Points};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
-const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+// ── Palette ──────────────────────────────────────────────────────────────────
 
-pub fn render(frame: &mut Frame, app: &App) {
-    let chunks = Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(frame.area());
+const AMBER: Color = Color::Rgb(255, 176, 0);
+const AMBER_DIM: Color = Color::Rgb(140, 100, 0);
+const STONE: Color = Color::Rgb(120, 120, 120);
+const STONE_DARK: Color = Color::Rgb(60, 60, 60);
+const BONE: Color = Color::Rgb(200, 200, 200);
+const VOID: Color = Color::Rgb(10, 10, 10);
 
-    render_sidebar(frame, app, chunks[0]);
-    render_chat(frame, app, chunks[1]);
-}
+// ── Waveform ─────────────────────────────────────────────────────────────────
 
-fn render_sidebar(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let items: Vec<ListItem> = app
-        .documents
-        .iter()
-        .map(|doc| ListItem::new(doc.name.as_str()))
-        .collect();
+const WAVEFORM_HEIGHT: u16 = 3;
 
-    let sidebar = List::new(items)
-        .block(Block::bordered().title("Documents"))
-        .highlight_style(Style::default().bg(Color::DarkGray));
-
-    let mut list_state = ListState::default();
-    list_state.select(Some(app.selected_index));
-
-    match &app.mode {
-        Mode::AddingDocument { input } => {
-            let sidebar_chunks =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area);
-            frame.render_stateful_widget(sidebar, sidebar_chunks[0], &mut list_state);
-            let input_bar =
-                Paragraph::new(input.as_str()).block(Block::bordered().title("File path:"));
-            frame.render_widget(input_bar, sidebar_chunks[1]);
-
-            frame.set_cursor_position((
-                sidebar_chunks[1].x + input.len() as u16 + 1,
-                sidebar_chunks[1].y + 1,
-            ));
+/// Generate waveform sample points based on app state.
+/// Returns (x, y) pairs in canvas coordinate space.
+fn waveform_points(width: f64, frame: usize, mode: &Mode) -> Vec<(f64, f64)> {
+    let samples = (width * 2.0) as usize;
+    match mode {
+        Mode::Loading { .. } => {
+            // Slow rolling sine for embedding
+            (0..samples)
+                .map(|i| {
+                    let x = i as f64 * width / samples as f64;
+                    let t = frame as f64 * 0.08;
+                    let y = (x * 0.3 + t).sin() * 0.8 + (x * 0.7 + t * 1.3).sin() * 0.4;
+                    (x, y)
+                })
+                .collect()
         }
-        Mode::Loading { message } => {
-            let sidebar_chunks =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).split(area);
-            frame.render_stateful_widget(sidebar, sidebar_chunks[0], &mut list_state);
-
-            let spinner_char = SPINNER[app.spinner_frame / 5 % SPINNER.len()];
-            let spinner_text = format!(" {} {}", spinner_char, message);
-            let spinner_bar = Paragraph::new(spinner_text)
-                .style(Style::default().fg(Color::Yellow))
-                .block(Block::bordered());
-            frame.render_widget(spinner_bar, sidebar_chunks[1]);
-        }
-        Mode::Normal => {
-            frame.render_stateful_widget(sidebar, area, &mut list_state);
+        _ => {
+            // Idle: flatline with subtle noise
+            (0..samples)
+                .map(|i| {
+                    let x = i as f64 * width / samples as f64;
+                    // Deterministic "noise" from frame + position
+                    let noise = ((frame.wrapping_mul(7).wrapping_add(i * 13)) % 100) as f64 / 100.0;
+                    let y = (noise - 0.5) * 0.1;
+                    (x, y)
+                })
+                .collect()
         }
     }
 }
 
-fn render_chat(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    // Calculate input height: auto-grow from 1 to 5 lines
-    let input_line_count = app.chat_input.lines().count().max(1).min(5);
-    let input_height = input_line_count as u16 + 2; // +2 for border
+// ── Main render ──────────────────────────────────────────────────────────────
 
-    let chat_chunks =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(input_height)]).split(area);
+pub fn render(frame: &mut Frame, app: &App) {
+    // Clear to void
+    let area = frame.area();
+    let bg = Block::default().style(Style::default().bg(VOID));
+    frame.render_widget(bg, area);
 
-    // -- Message history --
-    render_chat_messages(frame, app, chat_chunks[0]);
+    let panels =
+        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).split(area);
 
-    // -- Input area --
-    render_chat_input(frame, app, chat_chunks[1]);
+    render_sidebar(frame, app, panels[0]);
+    render_chat(frame, app, panels[1]);
 }
 
-fn render_chat_messages(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+// ── Sidebar ──────────────────────────────────────────────────────────────────
+
+fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+    let focused = app.focus == Focus::Sidebar;
+    let border_color = if focused { STONE } else { STONE_DARK };
+
+    // Reserve space for waveform at bottom
+    // Waveform always shown at bottom
+    let sections = if matches!(app.mode, Mode::AddingDocument { .. }) {
+        Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(3),
+            Constraint::Length(WAVEFORM_HEIGHT),
+        ])
+        .split(area)
+    } else if matches!(app.mode, Mode::Loading { .. }) {
+        Layout::vertical([Constraint::Min(1), Constraint::Length(WAVEFORM_HEIGHT)]).split(area)
+    } else {
+        Layout::vertical([Constraint::Min(1), Constraint::Length(WAVEFORM_HEIGHT)]).split(area)
+    };
+
+    // ── Document list ──
+    let items: Vec<ListItem> = app
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(i, doc)| {
+            let selected = i == app.selected_index;
+            let (gutter, name_style) = if selected {
+                (
+                    Span::styled("▎", Style::default().fg(AMBER)),
+                    Style::default().fg(BONE),
+                )
+            } else {
+                (
+                    Span::styled(" ", Style::default()),
+                    Style::default().fg(STONE).add_modifier(Modifier::DIM),
+                )
+            };
+            ListItem::new(Line::from(vec![
+                gutter,
+                Span::styled(&doc.name, name_style),
+            ]))
+        })
+        .collect();
+
+    let title_style = Style::default().fg(STONE).add_modifier(Modifier::DIM);
+    let sidebar = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::QuadrantOutside)
+                .border_style(Style::default().fg(border_color))
+                .title(Span::styled(" Documents ", title_style)),
+        )
+        .highlight_style(Style::default()); // no bg highlight -- gutter handles it
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(app.selected_index));
+
+    let list_area = sections[0];
+
+    match &app.mode {
+        Mode::AddingDocument { input } => {
+            frame.render_stateful_widget(sidebar, list_area, &mut list_state);
+
+            // Input bar for file path
+            let input_bar = Paragraph::new(Line::from(vec![
+                Span::styled("▎", Style::default().fg(AMBER)),
+                Span::styled(input.as_str(), Style::default().fg(BONE)),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::QuadrantOutside)
+                    .border_style(Style::default().fg(AMBER_DIM))
+                    .title(Span::styled(
+                        " path ",
+                        Style::default().fg(AMBER).add_modifier(Modifier::DIM),
+                    )),
+            );
+            frame.render_widget(input_bar, sections[1]);
+
+            frame.set_cursor_position((
+                sections[1].x + input.len() as u16 + 2, // +1 border +1 gutter
+                sections[1].y + 1,
+            ));
+
+            // Waveform
+            render_waveform(frame, app, sections[2]);
+        }
+        _ => {
+            frame.render_stateful_widget(sidebar, list_area, &mut list_state);
+            // Waveform
+            render_waveform(frame, app, sections[1]);
+        }
+    }
+}
+
+// ── Waveform visualizer ──────────────────────────────────────────────────────
+
+fn render_waveform(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width < 4 || area.height < 1 {
+        return;
+    }
+
+    let w = area.width as f64;
+    let points = waveform_points(w, app.spinner_frame, &app.mode);
+
+    let color = match &app.mode {
+        Mode::Loading { .. } => AMBER,
+        _ => STONE_DARK,
+    };
+
+    let canvas = Canvas::default()
+        .block(Block::default())
+        .x_bounds([0.0, w])
+        .y_bounds([-1.5, 1.5])
+        .marker(symbols::Marker::Braille)
+        .paint(move |ctx| {
+            let coords: Vec<(f64, f64)> = points.clone();
+            ctx.draw(&Points {
+                coords: &coords,
+                color,
+            });
+        });
+
+    frame.render_widget(canvas, area);
+}
+
+// ── Chat panel ───────────────────────────────────────────────────────────────
+
+fn render_chat(frame: &mut Frame, app: &App, area: Rect) {
+    // Auto-grow input: 1 to 5 lines, +1 for the gutter line itself (no border)
+    let raw_lines = if app.chat_input.is_empty() {
+        1
+    } else {
+        app.chat_input.lines().count().max(1)
+    };
+    let input_height = (raw_lines as u16).min(5) + 1; // +1 padding row above text
+
+    let sections =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(input_height)]).split(area);
+
+    render_chat_messages(frame, app, sections[0]);
+    render_chat_input(frame, app, sections[1]);
+}
+
+// ── Chat messages ────────────────────────────────────────────────────────────
+
+fn render_chat_messages(frame: &mut Frame, app: &App, area: Rect) {
+    let chat_width = area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
 
-    for msg in &app.chat_messages {
-        match msg.role {
-            ChatRole::User => {
-                lines.push(Line::from(Span::styled(
-                    "you",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::DIM),
-                )));
-                for line in msg.content.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {}", line),
-                        Style::default().fg(Color::White),
-                    )));
+    if app.chat_messages.is_empty() {
+        // Empty state -- subtle prompt
+        lines.push(Line::from(""));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "ask the oracle",
+            Style::default()
+                .fg(STONE_DARK)
+                .add_modifier(Modifier::ITALIC),
+        )));
+    } else {
+        for msg in &app.chat_messages {
+            match msg.role {
+                ChatRole::User => {
+                    // Thin rule
+                    let rule_width = chat_width.saturating_sub(4).min(40);
+                    let rule: String = "─".repeat(rule_width);
+                    lines.push(
+                        Line::from(Span::styled(rule, Style::default().fg(STONE_DARK)))
+                            .alignment(Alignment::Right),
+                    );
+
+                    // Label
+                    lines.push(
+                        Line::from(Span::styled(
+                            "you ",
+                            Style::default()
+                                .fg(STONE)
+                                .add_modifier(Modifier::DIM | Modifier::ITALIC),
+                        ))
+                        .alignment(Alignment::Right),
+                    );
+
+                    // Content -- right-aligned, dim
+                    for line in msg.content.lines() {
+                        lines.push(
+                            Line::from(Span::styled(
+                                format!("{} ", line),
+                                Style::default().fg(STONE),
+                            ))
+                            .alignment(Alignment::Right),
+                        );
+                    }
+                    lines.push(Line::from(""));
                 }
-                lines.push(Line::from(""));
-            }
-            ChatRole::Assistant => {
-                lines.push(Line::from(Span::styled(
-                    "oracle",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::DIM),
-                )));
-                for line in msg.content.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {}", line),
-                        Style::default().fg(Color::Gray),
-                    )));
+                ChatRole::Assistant => {
+                    // Amber gutter + content
+                    for line in msg.content.lines() {
+                        lines.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(AMBER)),
+                            Span::styled(line, Style::default().fg(BONE)),
+                        ]));
+                    }
+                    lines.push(Line::from(""));
                 }
-                lines.push(Line::from(""));
             }
         }
     }
@@ -118,7 +283,6 @@ fn render_chat_messages(frame: &mut Frame, app: &App, area: ratatui::layout::Rec
     let total_lines = text.height();
     let visible_height = area.height as usize;
 
-    // Clamp scroll: if MAX, jump to bottom
     let max_scroll = total_lines.saturating_sub(visible_height);
     let scroll = if app.chat_scroll == usize::MAX {
         max_scroll
@@ -126,45 +290,64 @@ fn render_chat_messages(frame: &mut Frame, app: &App, area: ratatui::layout::Rec
         app.chat_scroll.min(max_scroll)
     };
 
+    // No border -- open space
     let messages = Paragraph::new(text)
         .wrap(Wrap { trim: false })
         .scroll((scroll as u16, 0))
-        .block(Block::bordered().title("Chat"));
+        .style(Style::default().bg(VOID));
 
     frame.render_widget(messages, area);
 }
 
-fn render_chat_input(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let display_text = if app.chat_input.is_empty() && !app.chat_input_mode {
-        Text::from(Span::styled(
-            "ask...",
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::DIM),
-        ))
-    } else {
-        Text::from(app.chat_input.as_str())
-    };
+// ── Chat input ───────────────────────────────────────────────────────────────
 
-    let input_style = if app.chat_input_mode {
-        Style::default().fg(Color::White)
-    } else {
-        Style::default().fg(Color::Gray)
-    };
+fn render_chat_input(frame: &mut Frame, app: &App, area: Rect) {
+    let active = app.chat_input_mode && app.focus == Focus::Chat;
+    let gutter_color = if active { AMBER } else { STONE_DARK };
 
-    let input = Paragraph::new(display_text)
-        .style(input_style)
-        .block(Block::bordered());
+    let mut input_lines: Vec<Line> = Vec::new();
+
+    if app.chat_input.is_empty() && !active {
+        // Placeholder
+        input_lines.push(Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(gutter_color)),
+            Span::styled(
+                "ask...",
+                Style::default()
+                    .fg(STONE_DARK)
+                    .add_modifier(Modifier::DIM | Modifier::ITALIC),
+            ),
+        ]));
+    } else {
+        let content = if app.chat_input.is_empty() {
+            // Active but empty -- just show gutter + cursor position
+            vec![""]
+        } else {
+            app.chat_input.lines().collect()
+        };
+
+        for line in &content {
+            input_lines.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(gutter_color)),
+                Span::styled(
+                    line.to_string(),
+                    Style::default().fg(if active { BONE } else { STONE }),
+                ),
+            ]));
+        }
+    }
+
+    let input = Paragraph::new(Text::from(input_lines)).style(Style::default().bg(VOID));
 
     frame.render_widget(input, area);
 
-    // Place cursor when in input mode
-    if app.chat_input_mode && app.focus == Focus::Chat {
+    // Cursor
+    if active {
         let last_line = app.chat_input.lines().last().unwrap_or("");
         let cursor_y = app.chat_input.lines().count().max(1) - 1;
         frame.set_cursor_position((
-            area.x + last_line.len() as u16 + 1,
-            area.y + cursor_y as u16 + 1,
+            area.x + last_line.len() as u16 + 2, // +2 for "▎ " gutter
+            area.y + cursor_y as u16,
         ));
     }
 }
