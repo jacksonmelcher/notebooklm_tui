@@ -1,3 +1,4 @@
 /target
 /.env
 /notebooklm.db
+/notebooklm_tui.log
