@@ -106,7 +106,9 @@ impl App {
                                         tracing::info!("Stored {} chunks in DB", chunk_ids.len());
                                         if let Some(client) = &self.embedding_client {
                                             let rt = tokio::runtime::Handle::current();
-                                            match rt.block_on(client.embed(&chunks)) {
+                                            match tokio::task::block_in_place(|| {
+                                                rt.block_on(client.embed(&chunks))
+                                            }) {
                                                 Ok(embeddings) => {
                                                     let _ = self.db.set_chunk_embeddings(
                                                         &chunk_ids,
@@ -117,7 +119,7 @@ impl App {
                                                     );
                                                 }
                                                 Err(e) => {
-                                                    tracing::error!("Embedding failed: {:?}", e)
+                                                    tracing::error!("Embedding failed: {:?}", e);
                                                 }
                                             }
                                         } else {
