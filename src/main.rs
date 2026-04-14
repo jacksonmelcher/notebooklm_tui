@@ -11,11 +11,14 @@ use ratatui::{prelude::CrosstermBackend, Terminal};
 mod app;
 mod db;
 mod document;
+mod embedding;
 mod processing;
 mod ui;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+
     terminal::enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
 
