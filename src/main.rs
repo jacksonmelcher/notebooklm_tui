@@ -1,6 +1,7 @@
 use std::io::stdout;
 
 use app::App;
+use tracing_subscriber::fmt::format::FmtSpan;
 use crossterm::{
     event,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -18,6 +19,17 @@ mod ui;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
+
+    // Set up file-based logging (can't use stdout — ratatui owns it)
+    let log_file = std::fs::File::create("notebooklm_tui.log")?;
+    tracing_subscriber::fmt()
+        .with_writer(log_file)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(FmtSpan::CLOSE)
+        .with_ansi(false)
+        .init();
+
+    tracing::info!("Starting notebooklm_tui");
 
     terminal::enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;

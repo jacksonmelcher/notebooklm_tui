@@ -1,6 +1,6 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 
-use crate::{db::Db, document::Document, processing};
+use crate::{db::Db, document::Document, embedding::EmbeddingClient, processing};
 
 pub enum Mode {
     Normal,
@@ -10,6 +10,7 @@ pub enum Mode {
 pub struct App {
     pub should_quit: bool,
     pub db: Db,
+    pub embedding_client: Option<EmbeddingClient>,
     pub documents: Vec<Document>,
     pub selected_index: usize,
     pub mode: Mode,
@@ -19,11 +20,16 @@ impl App {
     pub fn new() -> anyhow::Result<Self> {
         let db = Db::open("notebooklm.db")?;
         let documents = db.list_documents()?;
+        let embedding_client = EmbeddingClient::new().ok();
+        if embedding_client.is_none() {
+            tracing::warn!("No OPENAI_API_KEY found — embedding disabled");
+        }
 
         Ok(Self {
             should_quit: false,
             db,
             documents,
+            embedding_client,
             selected_index: 0,
             mode: Mode::Normal,
         })
@@ -64,6 +70,7 @@ impl App {
             KeyCode::Char('d') => {
                 if let Some(doc) = self.documents.get(self.selected_index) {
                     let id = doc.id.clone();
+                    tracing::info!("Deleting document: {} ({})", doc.name, id);
                     let _ = self.db.delete_document(&id);
                     self.refresh_documents();
                 }
@@ -87,16 +94,46 @@ impl App {
             KeyCode::Enter => {
                 if let Mode::AddingDocument { input } = &self.mode {
                     let input = input.clone();
+                    tracing::info!("Adding document from path: {}", input);
                     match processing::read_document(&input) {
                         Ok((name, content)) => {
+                            tracing::info!("Read file '{}' ({} chars)", name, content.len());
                             let chunks = processing::chunk_text(&content, 1000, 200);
-                            if let Ok(id) = self.db.add_document(&name, &content) {
-                                let _ = self.db.add_chunks(&id, &chunks);
+                            tracing::info!("Split into {} chunks", chunks.len());
+                            match self.db.add_document(&name, &content) {
+                                Ok(id) => match self.db.add_chunks(&id, &chunks) {
+                                    Ok(chunk_ids) => {
+                                        tracing::info!("Stored {} chunks in DB", chunk_ids.len());
+                                        if let Some(client) = &self.embedding_client {
+                                            let rt = tokio::runtime::Handle::current();
+                                            match rt.block_on(client.embed(&chunks)) {
+                                                Ok(embeddings) => {
+                                                    let _ = self.db.set_chunk_embeddings(
+                                                        &chunk_ids,
+                                                        &embeddings,
+                                                    );
+                                                    tracing::info!(
+                                                        "Embeddings stored successfully"
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    tracing::error!("Embedding failed: {:?}", e)
+                                                }
+                                            }
+                                        } else {
+                                            tracing::warn!(
+                                                "No embedding client — skipping embeddings"
+                                            );
+                                        }
+                                    }
+                                    Err(e) => tracing::error!("Failed to store chunks: {:?}", e),
+                                },
+                                Err(e) => tracing::error!("Failed to add document: {:?}", e),
                             }
                             self.refresh_documents();
                         }
-                        Err(_) => {
-                            // TODO: show error in UI
+                        Err(e) => {
+                            tracing::error!("Failed to read document: {:?}", e);
                         }
                     }
                 }

@@ -26,8 +26,10 @@ impl Db {
             );",
         )?;
 
+        tracing::info!("Database opened at {}", path);
         Ok(Self { conn })
     }
+
     pub fn add_document(&self, name: &str, content: &str) -> anyhow::Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
@@ -58,8 +60,10 @@ impl Db {
         Ok(docs)
     }
 
-    pub fn add_chunks(&self, document_id: &str, chunks: &[String]) -> anyhow::Result<()> {
+    pub fn add_chunks(&self, document_id: &str, chunks: &[String]) -> anyhow::Result<Vec<String>> {
         let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::new();
+
         for (index, chunk) in chunks.iter().enumerate() {
             let id = uuid::Uuid::new_v4().to_string();
             tx.execute(
@@ -67,8 +71,29 @@ impl Db {
              VALUES (?1, ?2, ?3, NULL, ?4)",
                 params![id, document_id, chunk, index as i64],
             )?;
+            ids.push(id)
         }
         tx.commit()?;
+
+        Ok(ids)
+    }
+
+    pub fn set_chunk_embeddings(
+        &self,
+        chunk_ids: &[String],
+        embeddings: &[Vec<f32>],
+    ) -> anyhow::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        for (id, embedding) in chunk_ids.iter().zip(embeddings.iter()) {
+            let json = serde_json::to_string(embedding)?;
+            tx.execute(
+                "UPDATE document_chunks SET embedding = ?1 WHERE id = ?2",
+                params![json, id],
+            )?;
+        }
+        tx.commit()?;
+
         Ok(())
     }
 
@@ -79,6 +104,7 @@ impl Db {
         )?;
         self.conn
             .execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+        tracing::info!("Deleted document {} and its chunks", id);
         Ok(())
     }
 }
