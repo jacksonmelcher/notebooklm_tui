@@ -1,7 +1,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc;
 
-use crate::{db::Db, document::Document, embedding::EmbeddingClient, processing};
+use crate::{chat::ChatClient, db::Db, document::Document, embedding::EmbeddingClient, processing, search};
 
 pub enum BackgroundResult {
     EmbeddingsReady {
@@ -9,6 +9,9 @@ pub enum BackgroundResult {
         embeddings: Vec<Vec<f32>>,
     },
     EmbeddingsFailed(String),
+    StreamToken(String),
+    StreamDone,
+    StreamFailed(String),
 }
 
 pub enum Mode {
@@ -38,6 +41,7 @@ pub struct App {
     pub should_quit: bool,
     pub db: Db,
     pub embedding_client: Option<EmbeddingClient>,
+    pub chat_client: Option<ChatClient>,
     pub documents: Vec<Document>,
     pub selected_index: usize,
     pub mode: Mode,
@@ -47,6 +51,7 @@ pub struct App {
     pub chat_input: String,
     pub chat_input_mode: bool,
     pub chat_scroll: usize,
+    pub is_streaming: bool,
     bg_sender: mpsc::Sender<BackgroundResult>,
     bg_receiver: mpsc::Receiver<BackgroundResult>,
 }
@@ -56,17 +61,22 @@ impl App {
         let db = Db::open("notebooklm.db")?;
         let documents = db.list_documents()?;
         let embedding_client = EmbeddingClient::new().ok();
+        let chat_client = ChatClient::new().ok();
         if embedding_client.is_none() {
             tracing::warn!("No OPENAI_API_KEY found — embedding disabled");
         }
+        if chat_client.is_none() {
+            tracing::warn!("No OPENAI_API_KEY found — chat disabled");
+        }
 
-        let (bg_sender, bg_receiver) = mpsc::channel(8);
+        let (bg_sender, bg_receiver) = mpsc::channel(256);
 
         Ok(Self {
             should_quit: false,
             db,
             documents,
             embedding_client,
+            chat_client,
             selected_index: 0,
             mode: Mode::Normal,
             focus: Focus::Sidebar,
@@ -75,6 +85,7 @@ impl App {
             chat_input: String::new(),
             chat_input_mode: false,
             chat_scroll: 0,
+            is_streaming: false,
             bg_sender,
             bg_receiver,
         })
@@ -175,25 +186,25 @@ impl App {
     fn handle_chat_input(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         match code {
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
-                // Shift+Enter: send message
+                // Shift+Enter: newline
+                self.chat_input.push('\n');
+            }
+            KeyCode::Enter => {
+                // Enter: send message
                 let input = self.chat_input.trim().to_string();
-                if !input.is_empty() {
+                if !input.is_empty() && !self.is_streaming {
                     if input == "/clear" {
                         self.chat_messages.clear();
                     } else {
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::User,
-                            content: input,
+                            content: input.clone(),
                         });
-                        // TODO Phase 3: trigger RAG pipeline + streaming response
+                        self.send_chat_query(&input);
                     }
                     self.chat_input.clear();
-                    self.chat_scroll = usize::MAX; // jump to bottom
+                    self.chat_scroll = usize::MAX;
                 }
-            }
-            KeyCode::Enter => {
-                // Plain Enter: newline
-                self.chat_input.push('\n');
             }
             KeyCode::Char(c) => {
                 self.chat_input.push(c);
@@ -206,6 +217,93 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn send_chat_query(&mut self, query: &str) {
+        let Some(chat_client) = &self.chat_client else {
+            tracing::error!("No chat client available");
+            self.chat_messages.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: "no API key configured".to_string(),
+            });
+            return;
+        };
+
+        // RAG: embed query -> search -> build context
+        let embedding_client = self.embedding_client.clone();
+        let chat_client = chat_client.clone();
+        let sender = self.bg_sender.clone();
+        let query = query.to_string();
+
+        // Build conversation history for the API
+        let history: Vec<crate::chat::ChatMessage> = self
+            .chat_messages
+            .iter()
+            .filter_map(|m| {
+                let role = match m.role {
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                Some(crate::chat::ChatMessage {
+                    role: role.to_string(),
+                    content: m.content.clone(),
+                })
+            })
+            .collect();
+
+        // Load chunks from DB for search
+        let chunks = self.db.get_chunks_with_embeddings().unwrap_or_default();
+
+        self.is_streaming = true;
+
+        // Add empty assistant message that will be filled by streaming tokens
+        self.chat_messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: String::new(),
+        });
+
+        tokio::spawn(async move {
+            // Step 1: embed the query
+            let context_chunks = if let Some(emb_client) = embedding_client {
+                match emb_client.embed(&[query.clone()]).await {
+                    Ok(embeddings) => {
+                        if let Some(query_emb) = embeddings.first() {
+                            let results = search::search(query_emb, &chunks, 5);
+                            tracing::info!(
+                                "RAG search returned {} results (top score: {:.3})",
+                                results.len(),
+                                results.first().map_or(0.0, |r| r.score)
+                            );
+                            results.into_iter().map(|r| r.content).collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Query embedding failed: {:?}", e);
+                        Vec::new()
+                    }
+                }
+            } else {
+                tracing::warn!("No embedding client — skipping RAG search");
+                Vec::new()
+            };
+
+            // Step 2: build messages with context
+            // Don't include the last message in history -- it's the user query we just added
+            let history_for_api: Vec<crate::chat::ChatMessage> = history
+                .iter()
+                .rev()
+                .skip(1) // skip the user query we're about to send
+                .rev()
+                .cloned()
+                .collect();
+            let messages =
+                ChatClient::build_messages(&context_chunks, &history_for_api, &query);
+
+            // Step 3: stream completion
+            chat_client.stream_completion(messages, sender).await;
+        });
     }
 
     fn handle_adding_document(&mut self, code: KeyCode) {
@@ -295,7 +393,8 @@ impl App {
     pub fn tick(&mut self) {
         self.spinner_frame = self.spinner_frame.wrapping_add(1);
 
-        if let Ok(result) = self.bg_receiver.try_recv() {
+        // Drain all available results this frame
+        while let Ok(result) = self.bg_receiver.try_recv() {
             match result {
                 BackgroundResult::EmbeddingsReady {
                     chunk_ids,
@@ -310,6 +409,29 @@ impl App {
                 BackgroundResult::EmbeddingsFailed(err) => {
                     tracing::error!("Embedding failed: {}", err);
                     self.mode = Mode::Normal;
+                }
+                BackgroundResult::StreamToken(token) => {
+                    // Append token to the last assistant message
+                    if let Some(msg) = self.chat_messages.last_mut() {
+                        if msg.role == ChatRole::Assistant {
+                            msg.content.push_str(&token);
+                            self.chat_scroll = usize::MAX;
+                        }
+                    }
+                }
+                BackgroundResult::StreamDone => {
+                    tracing::info!("Stream complete");
+                    self.is_streaming = false;
+                }
+                BackgroundResult::StreamFailed(err) => {
+                    tracing::error!("Stream failed: {}", err);
+                    // Put error in the assistant message
+                    if let Some(msg) = self.chat_messages.last_mut() {
+                        if msg.role == ChatRole::Assistant {
+                            msg.content = format!("error: {}", err);
+                        }
+                    }
+                    self.is_streaming = false;
                 }
             }
         }

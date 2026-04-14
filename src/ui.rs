@@ -22,31 +22,46 @@ const WAVEFORM_HEIGHT: u16 = 3;
 
 /// Generate waveform sample points based on app state.
 /// Returns (x, y) pairs in canvas coordinate space.
-fn waveform_points(width: f64, frame: usize, mode: &Mode) -> Vec<(f64, f64)> {
+fn waveform_points(width: f64, frame: usize, mode: &Mode, is_streaming: bool) -> Vec<(f64, f64)> {
     let samples = (width * 2.0) as usize;
-    match mode {
-        Mode::Loading { .. } => {
-            // Slow rolling sine for embedding
-            (0..samples)
-                .map(|i| {
-                    let x = i as f64 * width / samples as f64;
-                    let t = frame as f64 * 0.08;
-                    let y = (x * 0.3 + t).sin() * 0.8 + (x * 0.7 + t * 1.3).sin() * 0.4;
-                    (x, y)
-                })
-                .collect()
-        }
-        _ => {
-            // Idle: flatline with subtle noise
-            (0..samples)
-                .map(|i| {
-                    let x = i as f64 * width / samples as f64;
-                    // Deterministic "noise" from frame + position
-                    let noise = ((frame.wrapping_mul(7).wrapping_add(i * 13)) % 100) as f64 / 100.0;
-                    let y = (noise - 0.5) * 0.1;
-                    (x, y)
-                })
-                .collect()
+    if is_streaming {
+        // Streaming: jittery, rapid waveform
+        (0..samples)
+            .map(|i| {
+                let x = i as f64 * width / samples as f64;
+                let t = frame as f64 * 0.2;
+                let jitter = ((frame.wrapping_mul(31).wrapping_add(i * 7)) % 100) as f64 / 100.0;
+                let y = (x * 0.5 + t).sin() * 0.6
+                    + (x * 1.3 + t * 2.1).sin() * 0.3
+                    + (jitter - 0.5) * 0.5;
+                (x, y)
+            })
+            .collect()
+    } else {
+        match mode {
+            Mode::Loading { .. } => {
+                // Slow rolling sine for embedding
+                (0..samples)
+                    .map(|i| {
+                        let x = i as f64 * width / samples as f64;
+                        let t = frame as f64 * 0.08;
+                        let y = (x * 0.3 + t).sin() * 0.8 + (x * 0.7 + t * 1.3).sin() * 0.4;
+                        (x, y)
+                    })
+                    .collect()
+            }
+            _ => {
+                // Idle: flatline with subtle noise
+                (0..samples)
+                    .map(|i| {
+                        let x = i as f64 * width / samples as f64;
+                        let noise =
+                            ((frame.wrapping_mul(7).wrapping_add(i * 13)) % 100) as f64 / 100.0;
+                        let y = (noise - 0.5) * 0.1;
+                        (x, y)
+                    })
+                    .collect()
+            }
         }
     }
 }
@@ -173,15 +188,20 @@ fn render_waveform(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let w = area.width as f64;
-    let points = waveform_points(w, app.spinner_frame, &app.mode);
+    let points = waveform_points(w, app.spinner_frame, &app.mode, app.is_streaming);
 
-    let color = match &app.mode {
-        Mode::Loading { .. } => AMBER,
-        _ => STONE_DARK,
+    let color = if app.is_streaming {
+        AMBER
+    } else {
+        match &app.mode {
+            Mode::Loading { .. } => AMBER,
+            _ => STONE_DARK,
+        }
     };
 
     let canvas = Canvas::default()
-        .block(Block::default())
+        .block(Block::default().style(Style::default().bg(VOID)))
+        .background_color(VOID)
         .x_bounds([0.0, w])
         .y_bounds([-1.5, 1.5])
         .marker(symbols::Marker::Braille)

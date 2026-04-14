@@ -10,6 +10,7 @@ use crossterm::{
 use ratatui::{prelude::CrosstermBackend, Terminal};
 
 mod app;
+mod chat;
 mod db;
 mod document;
 mod embedding;
