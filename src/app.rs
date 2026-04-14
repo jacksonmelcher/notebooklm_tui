@@ -1,10 +1,20 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use tokio::sync::mpsc;
 
 use crate::{db::Db, document::Document, embedding::EmbeddingClient, processing};
+
+pub enum BackgroundResult {
+    EmbeddingsReady {
+        chunk_ids: Vec<String>,
+        embeddings: Vec<Vec<f32>>,
+    },
+    EmbeddingsFailed(String),
+}
 
 pub enum Mode {
     Normal,
     AddingDocument { input: String },
+    Loading { message: String },
 }
 
 pub struct App {
@@ -14,6 +24,9 @@ pub struct App {
     pub documents: Vec<Document>,
     pub selected_index: usize,
     pub mode: Mode,
+    pub spinner_frame: usize,
+    bg_sender: mpsc::Sender<BackgroundResult>,
+    bg_receiver: mpsc::Receiver<BackgroundResult>,
 }
 
 impl App {
@@ -25,6 +38,8 @@ impl App {
             tracing::warn!("No OPENAI_API_KEY found — embedding disabled");
         }
 
+        let (bg_sender, bg_receiver) = mpsc::channel(8);
+
         Ok(Self {
             should_quit: false,
             db,
@@ -32,6 +47,9 @@ impl App {
             embedding_client,
             selected_index: 0,
             mode: Mode::Normal,
+            spinner_frame: 0,
+            bg_sender,
+            bg_receiver,
         })
     }
 
@@ -45,6 +63,7 @@ impl App {
             match &self.mode {
                 Mode::Normal => self.handle_normal(code),
                 Mode::AddingDocument { .. } => self.handle_adding_document(code),
+                Mode::Loading { .. } => self.handle_loading(code),
             }
         }
     }
@@ -105,46 +124,91 @@ impl App {
                                     Ok(chunk_ids) => {
                                         tracing::info!("Stored {} chunks in DB", chunk_ids.len());
                                         if let Some(client) = &self.embedding_client {
-                                            let rt = tokio::runtime::Handle::current();
-                                            match tokio::task::block_in_place(|| {
-                                                rt.block_on(client.embed(&chunks))
-                                            }) {
-                                                Ok(embeddings) => {
-                                                    let _ = self.db.set_chunk_embeddings(
-                                                        &chunk_ids,
-                                                        &embeddings,
-                                                    );
-                                                    tracing::info!(
-                                                        "Embeddings stored successfully"
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    tracing::error!("Embedding failed: {:?}", e);
-                                                }
-                                            }
+                                            let client = client.clone();
+                                            let sender = self.bg_sender.clone();
+                                            tokio::spawn(async move {
+                                                let result = match client.embed(&chunks).await {
+                                                    Ok(embeddings) => {
+                                                        tracing::info!("Embedding complete");
+                                                        BackgroundResult::EmbeddingsReady {
+                                                            chunk_ids,
+                                                            embeddings,
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        tracing::error!("Embedding failed: {:?}", e);
+                                                        BackgroundResult::EmbeddingsFailed(
+                                                            e.to_string(),
+                                                        )
+                                                    }
+                                                };
+                                                let _ = sender.send(result).await;
+                                            });
+                                            self.mode = Mode::Loading {
+                                                message: "Embedding chunks...".to_string(),
+                                            };
                                         } else {
                                             tracing::warn!(
                                                 "No embedding client — skipping embeddings"
                                             );
+                                            self.mode = Mode::Normal;
                                         }
                                     }
-                                    Err(e) => tracing::error!("Failed to store chunks: {:?}", e),
+                                    Err(e) => {
+                                        tracing::error!("Failed to store chunks: {:?}", e);
+                                        self.mode = Mode::Normal;
+                                    }
                                 },
-                                Err(e) => tracing::error!("Failed to add document: {:?}", e),
+                                Err(e) => {
+                                    tracing::error!("Failed to add document: {:?}", e);
+                                    self.mode = Mode::Normal;
+                                }
                             }
                             self.refresh_documents();
                         }
                         Err(e) => {
                             tracing::error!("Failed to read document: {:?}", e);
+                            self.mode = Mode::Normal;
                         }
                     }
+                } else {
+                    self.mode = Mode::Normal;
                 }
-                self.mode = Mode::Normal;
             }
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
             }
             _ => {}
+        }
+    }
+
+    fn handle_loading(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('q') => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+
+        if let Ok(result) = self.bg_receiver.try_recv() {
+            match result {
+                BackgroundResult::EmbeddingsReady {
+                    chunk_ids,
+                    embeddings,
+                } => {
+                    match self.db.set_chunk_embeddings(&chunk_ids, &embeddings) {
+                        Ok(_) => tracing::info!("Embeddings stored successfully"),
+                        Err(e) => tracing::error!("Failed to store embeddings: {:?}", e),
+                    }
+                    self.mode = Mode::Normal;
+                }
+                BackgroundResult::EmbeddingsFailed(err) => {
+                    tracing::error!("Embedding failed: {}", err);
+                    self.mode = Mode::Normal;
+                }
+            }
         }
     }
 

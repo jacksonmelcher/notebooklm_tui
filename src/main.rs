@@ -45,6 +45,8 @@ async fn main() -> anyhow::Result<()> {
             app.update(ev);
         }
 
+        app.tick();
+
         if app.should_quit {
             break;
         }

@@ -18,6 +18,7 @@ struct EmbeddingData {
     embedding: Vec<f32>,
 }
 
+#[derive(Clone)]
 pub struct EmbeddingClient {
     client: reqwest::Client,
     api_key: String,
