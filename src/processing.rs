@@ -7,10 +7,15 @@ pub fn read_document(path: &str) -> anyhow::Result<(String, String)> {
         .ok_or(anyhow::anyhow!("no filename"))?
         .to_string_lossy()
         .to_string();
+    tracing::debug!("Reading file: {:?}", path);
     let content = match path.extension().and_then(|e| e.to_str()) {
         Some("txt") | Some("md") => std::fs::read_to_string(path)?,
-        _ => anyhow::bail!("unsupported file type (use .txt or .md)"),
+        ext => {
+            tracing::error!("Unsupported file extension: {:?}", ext);
+            anyhow::bail!("unsupported file type (use .txt or .md)");
+        }
     };
+    tracing::debug!("Read {} chars from {}", content.len(), name);
     Ok((name, content))
 }
 
