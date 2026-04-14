@@ -60,8 +60,15 @@ impl ChatClient {
 
         // System prompt with context
         let mut system = String::from(
-            "You are a knowledgeable oracle. Answer questions based on the provided document context. \
-             If the context doesn't contain relevant information, say so honestly.\n\n"
+            "You are the oracle — a knowledge system embedded in a terminal interface called openbooklm. \
+             Users add documents to their notebook and consult you about their contents.\n\n\
+             Answer questions strictly from the provided document context. Be direct and concise — \
+             your responses are rendered in a terminal. Use markdown formatting (bold, italic, \
+             lists, headings, code blocks) when it aids clarity.\n\n\
+             If the context doesn't contain relevant information, say so plainly and suggest what \
+             kinds of documents the user could add to help answer their question. Do not answer \
+             from general knowledge.\n\n\
+             If someone refers to \"the oracle,\" that's you.\n\n"
         );
 
         if !context_chunks.is_empty() {
@@ -71,7 +78,7 @@ impl ChatClient {
             }
             system.push_str("\n--- END CONTEXT ---\n");
         } else {
-            system.push_str("No document context is available. Answer based on general knowledge and let the user know no documents were found.\n");
+            system.push_str("No document context is available. Tell the user you have no documents to draw from and suggest they add relevant documents to their notebook.\n");
         }
 
         messages.push(ChatMessage {
