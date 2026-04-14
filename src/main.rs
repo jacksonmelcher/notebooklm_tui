@@ -3,7 +3,7 @@ use std::io::stdout;
 use app::App;
 use tracing_subscriber::fmt::format::FmtSpan;
 use crossterm::{
-    event,
+    event::{self, KeyboardEnhancementFlags, PushKeyboardEnhancementFlags, PopKeyboardEnhancementFlags},
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand,
 };
@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
 
     // Set up file-based logging (can't use stdout — ratatui owns it)
-    let log_file = std::fs::File::create("notebooklm_tui.log")?;
+    let log_file = std::fs::File::create("openbooklm.log")?;
     tracing_subscriber::fmt()
         .with_writer(log_file)
         .with_max_level(tracing::Level::DEBUG)
@@ -30,10 +30,14 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    tracing::info!("Starting notebooklm_tui");
+    tracing::info!("Starting openbooklm");
 
     terminal::enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
+    stdout().execute(PushKeyboardEnhancementFlags(
+        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+    ))?;
 
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut app = App::new()?;
@@ -53,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    stdout().execute(PopKeyboardEnhancementFlags)?;
     stdout().execute(LeaveAlternateScreen)?;
     terminal::disable_raw_mode()?;
 

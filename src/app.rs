@@ -1,4 +1,4 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::sync::mpsc;
 
 use crate::{db::Db, document::Document, embedding::EmbeddingClient, processing};
@@ -17,6 +17,23 @@ pub enum Mode {
     Loading { message: String },
 }
 
+#[derive(PartialEq, Eq)]
+pub enum Focus {
+    Sidebar,
+    Chat,
+}
+
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
 pub struct App {
     pub should_quit: bool,
     pub db: Db,
@@ -24,7 +41,12 @@ pub struct App {
     pub documents: Vec<Document>,
     pub selected_index: usize,
     pub mode: Mode,
+    pub focus: Focus,
     pub spinner_frame: usize,
+    pub chat_messages: Vec<ChatMessage>,
+    pub chat_input: String,
+    pub chat_input_mode: bool,
+    pub chat_scroll: usize,
     bg_sender: mpsc::Sender<BackgroundResult>,
     bg_receiver: mpsc::Receiver<BackgroundResult>,
 }
@@ -47,7 +69,12 @@ impl App {
             embedding_client,
             selected_index: 0,
             mode: Mode::Normal,
+            focus: Focus::Sidebar,
             spinner_frame: 0,
+            chat_messages: Vec::new(),
+            chat_input: String::new(),
+            chat_input_mode: false,
+            chat_scroll: 0,
             bg_sender,
             bg_receiver,
         })
@@ -56,26 +83,54 @@ impl App {
     pub fn update(&mut self, event: Event) {
         if let Event::Key(KeyEvent {
             code,
+            modifiers,
             kind: KeyEventKind::Press,
             ..
         }) = event
         {
+            // Ctrl+C quits from any state
+            if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+                self.should_quit = true;
+                return;
+            }
+
             match &self.mode {
-                Mode::Normal => self.handle_normal(code),
+                Mode::Normal => self.handle_normal(code, modifiers),
                 Mode::AddingDocument { .. } => self.handle_adding_document(code),
-                Mode::Loading { .. } => self.handle_loading(code),
+                Mode::Loading { .. } => {}
             }
         }
     }
 
-    fn handle_normal(&mut self, code: KeyCode) {
+    fn handle_normal(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        // Tab toggles focus (only in Normal mode)
+        if code == KeyCode::Tab {
+            self.focus = match self.focus {
+                Focus::Sidebar => Focus::Chat,
+                Focus::Chat => Focus::Sidebar,
+            };
+            return;
+        }
+
+        match self.focus {
+            Focus::Sidebar => self.handle_sidebar(code),
+            Focus::Chat => {
+                if self.chat_input_mode {
+                    self.handle_chat_input(code, modifiers);
+                } else {
+                    self.handle_chat_normal(code);
+                }
+            }
+        }
+    }
+
+    fn handle_sidebar(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('a') => {
                 self.mode = Mode::AddingDocument {
                     input: String::new(),
                 };
             }
-            KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('j') | KeyCode::Down => {
                 if !self.documents.is_empty() {
                     self.selected_index = (self.selected_index + 1).min(self.documents.len() - 1);
@@ -93,6 +148,61 @@ impl App {
                     let _ = self.db.delete_document(&id);
                     self.refresh_documents();
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_chat_normal(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('i') | KeyCode::Enter => {
+                self.chat_input_mode = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.chat_scroll = self.chat_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.chat_scroll = self.chat_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('G') => {
+                // Jump to bottom -- set to a large value, ui will clamp
+                self.chat_scroll = usize::MAX;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_chat_input(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        match code {
+            KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+                // Shift+Enter: send message
+                let input = self.chat_input.trim().to_string();
+                if !input.is_empty() {
+                    if input == "/clear" {
+                        self.chat_messages.clear();
+                    } else {
+                        self.chat_messages.push(ChatMessage {
+                            role: ChatRole::User,
+                            content: input,
+                        });
+                        // TODO Phase 3: trigger RAG pipeline + streaming response
+                    }
+                    self.chat_input.clear();
+                    self.chat_scroll = usize::MAX; // jump to bottom
+                }
+            }
+            KeyCode::Enter => {
+                // Plain Enter: newline
+                self.chat_input.push('\n');
+            }
+            KeyCode::Char(c) => {
+                self.chat_input.push(c);
+            }
+            KeyCode::Backspace => {
+                self.chat_input.pop();
+            }
+            KeyCode::Esc => {
+                self.chat_input_mode = false;
             }
             _ => {}
         }
@@ -178,13 +288,6 @@ impl App {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
             }
-            _ => {}
-        }
-    }
-
-    fn handle_loading(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Char('q') => self.should_quit = true,
             _ => {}
         }
     }
